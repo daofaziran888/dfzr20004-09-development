@@ -1,4 +1,8 @@
-"""统一资源接口：查询、导出、登记和动作按模块 key 分派到领域服务。"""
+"""统一资源接口：查询、导出、登记和动作按模块 key 分派到领域服务。
+
+缺测、替代观测回执和发航复核的登记/动作会触发跨模块联动，
+由 `observation_flow` 接管；其余模块仍走服务基类的通用流程。
+"""
 from __future__ import annotations
 
 import csv
@@ -9,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
-from app.services import service_for
+from app.services import observation_flow, service_for
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -85,6 +89,22 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
+    if module == "observation_gap":
+        result = observation_flow.register_gap(payload.values)
+        entry = result.get("gap")
+        if entry is not None:
+            entry = {**entry, "review": result.get("review")}
+        return ActionResult(ok=bool(result["ok"]), message=result["message"], entry=entry)
+    if module == "substitute_receipt":
+        result = observation_flow.register_receipt(payload.values)
+        return ActionResult(
+            ok=bool(result["ok"]), message=result["message"], entry=result.get("receipt"))
+    if module == "water_gauge" and payload.values.get("观测时间"):
+        result = observation_flow.record_reading(payload.values)
+        entry = result.get("reading")
+        if entry is not None:
+            entry = {**entry, "reviews": result.get("reviews", [])}
+        return ActionResult(ok=bool(result["ok"]), message=result["message"], entry=entry)
     entry, missing = service.create_entry(payload.values)
     if missing:
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
@@ -94,5 +114,25 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    action = payload.action.strip()
+    if module == "substitute_receipt" and action == "核验回执":
+        receipt, message = observation_flow.verify_receipt(entry_id)
+        entry = receipt
+        if receipt is not None:
+            entry = {
+                **receipt,
+                "coverage": _receipt_coverage_safe(entry_id),
+            }
+        return ActionResult(ok=receipt is not None, message=message, entry=entry)
+    if module == "dispatch_review" and action == "重新研判":
+        review, evaluation, message = observation_flow.reassess(entry_id)
+        entry = {**review, "evaluation": evaluation} if review is not None else None
+        return ActionResult(ok=review is not None and evaluation is not None,
+                            message=message, entry=entry)
+    entry, message = service.run_action(entry_id, action)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+def _receipt_coverage_safe(receipt_id: int) -> dict:
+    from app.services import water_observation
+    return water_observation.receipt_coverage(receipt_id)

@@ -173,7 +173,13 @@ def cargo_damage_trace(damage_id: int) -> dict[str, Any]:
 # ── 航线水位气象联动 ─────────────────────────────────────────────────
 
 def route_safety_status(route_id: int) -> dict[str, Any]:
-    """航线安全状态：水位监测 + 气象预警 + 禁限航。"""
+    """航线安全状态：水位监测 + 气象预警 + 禁限航 + 缺测/替代观测研判。
+
+    水位研判只承认有观测的分钟：缺测窗口里没有替代回执覆盖的部分，
+    即使水位读数没有写"超警戒"，也不能判为可通行。
+    """
+    from app.services.water_observation import evaluate_route_observation
+
     route = _find_one("route", route_id)
     if not route:
         return {"found": False, "route_id": route_id}
@@ -181,24 +187,36 @@ def route_safety_status(route_id: int) -> dict[str, Any]:
     water_gauges = _rows_by_field("water_gauge", "route_id", route_id)
     weather_alerts = _rows_by_field("weather_alert", "route_id", route_id)
     season_bans = _rows_by_field("season_ban", "route_id", route_id)
+    observation = evaluate_route_observation(route_id)
+    observation_blocked = bool(
+        observation.get("found") and observation.get("summary", {}).get("not_passable_minutes")
+    )
 
     has_warning = any(w.get("当前水位", "") == "超警戒" for w in water_gauges)
     has_alert = any(a.get("status") == "已确认" for a in weather_alerts)
     has_ban = any(b.get("status") == "已确认" for b in season_bans)
+
+    observation_warnings = [
+        item["summary_text"] for item in observation.get("gaps", [])
+        if item.get("not_passable_minutes")
+    ]
 
     return {
         "found": True,
         "route_id": route_id,
         "route_from": route.get("起点港", "—"),
         "route_to": route.get("终点港", "—"),
-        "safe_to_navigate": not (has_warning or has_alert or has_ban),
+        "safe_to_navigate": not (
+            has_warning or has_alert or has_ban or observation_blocked),
         "water_gauges": water_gauges,
         "weather_alerts": weather_alerts,
         "season_bans": season_bans,
+        "observation": observation,
         "warnings": [
             *(f"水位超警戒: {w.get('监测站点')}" for w in water_gauges if w.get('当前水位') == '超警戒'),
             *(f"气象预警: {a.get('预警类型')}-{a.get('预警等级')}" for a in weather_alerts if a.get('status') == '已确认'),
             *(f"禁限航: {b.get('禁航河段')}" for b in season_bans if b.get('status') == '已确认'),
+            *observation_warnings,
         ],
     }
 

@@ -20,6 +20,9 @@ from app.services.ais_track import AisTrackService
 from app.services.incident_log import IncidentLogService
 from app.services.discharge import DischargeService
 from app.services.season_ban import SeasonBanService
+from app.services.observation_gap import ObservationGapService
+from app.services.substitute_receipt import SubstituteReceiptService
+from app.services.dispatch_review import DispatchReviewService
 
 SERVICES: dict[str, BaseModuleService] = {
     "vessel": VesselService(),
@@ -40,6 +43,9 @@ SERVICES: dict[str, BaseModuleService] = {
     "incident_log": IncidentLogService(),
     "discharge": DischargeService(),
     "season_ban": SeasonBanService(),
+    "observation_gap": ObservationGapService(),
+    "substitute_receipt": SubstituteReceiptService(),
+    "dispatch_review": DispatchReviewService(),
 }
 
 

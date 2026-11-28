@@ -405,3 +405,161 @@ def test_status_flow_with_cross_ref():
     voyage = _get("voyage", voyage_id)
     assert voyage["status"] == "已撤回"
     assert voyage.get("vessel_id") == vessel_id  # 引用仍保留
+
+# ── 缺测待核 / 替代观测回执 / 发航复核 ──────────────────────────────
+
+def _gap_payload(**overrides):
+    values = {
+        "监测站点": "测试水文站", "缺测开始": "2026-11-28 08:00",
+        "缺测结束": "2026-11-28 09:00", "数据状态": "暂无读数",
+    }
+    values.update(overrides)
+    return {"values": values}
+
+
+def _receipt_payload(**overrides):
+    values = {
+        "替代站点": "测试代测站", "替代站类型": "邻近站",
+        "观测开始": "2026-11-28 08:20", "观测结束": "2026-11-28 09:00",
+        "观测方式": "人工代测",
+    }
+    values.update(overrides)
+    return {"values": values}
+
+
+def test_gap_distinguishes_no_reading_and_abnormal():
+    """暂无读数和记录异常必须分开登记，且都生成未完成的发航复核。"""
+    normal = client.post("/api/observation_gap/register",
+                         json=_gap_payload(监测站点="区分站A")).json()
+    assert normal["ok"]
+    assert normal["entry"]["数据状态"] == "暂无读数"
+    assert normal["entry"]["status"] == "待核实"
+    assert normal["entry"]["review"]["status"] == "尚未完成"
+    assert normal["entry"]["review"]["复核结论"] == "尚不能认作可通行"
+
+    abnormal = client.post("/api/observation_gap/register",
+                           json=_gap_payload(监测站点="区分站B", 数据状态="记录异常")).json()
+    assert abnormal["ok"]
+    assert abnormal["entry"]["数据状态"] == "记录异常"
+    assert abnormal["entry"]["abnormal"] is True
+
+    rejected = client.post("/api/observation_gap/register",
+                           json=_gap_payload(监测站点="区分站C", 数据状态="正常")).json()
+    assert not rejected["ok"]
+
+
+def test_receipt_reports_substitute_station_and_actual_minutes():
+    """回执必须能查出替代站和与缺测窗口的实际覆盖分钟。"""
+    gap = client.post("/api/observation_gap/register",
+                      json=_gap_payload(监测站点="回执站A")).json()
+    gap_id = gap["entry"]["id"]
+
+    receipt = client.post("/api/substitute_receipt/register",
+                          json=_receipt_payload(gap_id=gap_id)).json()
+    assert receipt["ok"]
+    receipt_id = receipt["entry"]["receipt_id"]
+    # 回执窗口 08:20-09:00，缺测窗口 08:00-09:00 → 实际只覆盖 40 分钟
+    assert receipt["entry"]["替代站点"] == "测试代测站"
+    assert receipt["entry"]["实际覆盖分钟"] == 40
+    assert receipt["entry"]["counts_as_coverage"] is False  # 未核验不计入覆盖
+
+    verified = client.post(f"/api/substitute_receipt/{receipt_id}/verify", json={}).json()
+    assert verified["ok"]
+    assert verified["entry"]["实际覆盖分钟"] == 40
+
+    coverage = client.get(f"/api/substitute_receipt/{receipt_id}/coverage").json()
+    assert coverage["替代站点"] == "测试代测站"
+    assert coverage["actual_covered"]["start"] == "2026-11-28 08:20"
+    assert coverage["actual_covered"]["end"] == "2026-11-28 09:00"
+
+
+def test_uncovered_minutes_are_not_treated_as_zero_reading():
+    """没有观测的分钟不能按零读数判为可通行。"""
+    gap = client.post("/api/observation_gap/register",
+                      json=_gap_payload(监测站点="未覆盖站A")).json()
+    gap_id = gap["entry"]["id"]
+    receipt = client.post("/api/substitute_receipt/register",
+                          json=_receipt_payload(gap_id=gap_id)).json()
+    client.post(f"/api/substitute_receipt/{receipt['entry']['receipt_id']}/verify", json={})
+
+    evaluation = client.get(f"/api/observation_gap/{gap_id}/evaluation").json()
+    assert evaluation["window"]["minutes"] == 60
+    assert evaluation["uncovered_minutes"] == 20
+    assert evaluation["coverage_minutes"] == 40
+    assert evaluation["uncovered"][0]["start"] == "2026-11-28 08:00"
+    assert evaluation["uncovered"][0]["end"] == "2026-11-28 08:20"
+    assert evaluation["conclusion"] == "尚不能认作可通行"
+    assert evaluation["partial"] is True
+    # 有回执覆盖的 40 分钟可以放行，未覆盖的 20 分钟不能按零读数放行
+    assert [(item["start"], item["end"]) for item in evaluation["passable"]] == [
+        ("2026-11-28 08:20", "2026-11-28 09:00")]
+
+
+def test_overlapping_stations_are_not_double_counted():
+    """两个站的覆盖区间重叠时，只按并集计一次覆盖。"""
+    from app.services.observation import merge_intervals, minutes_of, parse_moment
+
+    left = (parse_moment("2026-11-28 08:20"), parse_moment("2026-11-28 09:00"))
+    right = (parse_moment("2026-11-28 08:30"), parse_moment("2026-11-28 09:00"))
+    merged = merge_intervals([left, right])
+    assert minutes_of(merged) == 40
+    assert minutes_of([left, right]) == 70  # 重叠的 30 分钟被重复计算
+
+
+def test_late_over_warning_reading_stays_visible_and_needs_reassess():
+    """迟到的原站超警戒读数：仍可查、挂到未完成复核、重新研判后仍阻断。"""
+    gap = client.post("/api/observation_gap/register",
+                      json=_gap_payload(监测站点="迟到站A")).json()
+    gap_id = gap["entry"]["id"]
+    review_id = gap["entry"]["review"]["id"]
+    receipt = client.post("/api/substitute_receipt/register",
+                          json=_receipt_payload(gap_id=gap_id)).json()
+    client.post(f"/api/substitute_receipt/{receipt['entry']['receipt_id']}/verify", json={})
+
+    reading = client.post("/api/water_gauge/record", json={"values": {
+        "监测站点": "迟到站A", "当前水位": "超警戒", "警戒水位": "53.0m",
+        "观测时间": "2026-11-28 08:30", "数据状态": "正常",
+    }}).json()
+    assert reading["ok"]
+    assert reading["entry"]["reviews"], "迟到超警戒读数应自动挂到未完成复核"
+
+    review = client.get(f"/api/dispatch_review/{review_id}").json()
+    assert review["status"] == "尚未完成"
+    assert review["待重新研判"] is True
+
+    result = client.post(f"/api/dispatch_review/{review_id}/reassess",
+                         json={"now": "2026-11-28 09:15"}).json()
+    assert result["ok"]
+    entry = result["entry"]
+    assert entry["复核结论"] == "部分区间尚不能认作可通行"
+    assert entry["status"] == "尚未完成"
+    assert entry["迟到超警戒记录"][0]["观测时间"] == "2026-11-28 08:30"
+    assert entry["关联回执"][0]["替代站点"] == "测试代测站"
+    assert entry["关联回执"][0]["实际覆盖分钟"] == 40
+
+    blocked = {(item["start"], item["end"]) for item in entry["阻断区间"]}
+    assert ("2026-11-28 08:00", "2026-11-28 08:20") in blocked
+    assert ("2026-11-28 08:30", "2026-11-28 09:00") in blocked
+
+    # 迟到记录在普通水位查询接口里也还能查到
+    readings = client.get("/api/water_gauge", params={"keyword": "迟到站A"}).json()
+    assert readings["total"] >= 1
+
+    # 路线研判引用回执、说明不可通行区间，并给出下一次复测入口
+    route = client.post("/api/route", json={"values": {
+        "起点港": "迟到港A", "终点港": "迟到港B", "航程公里": "100公里",
+    }}).json()
+    assert route["ok"]
+    route_id = route["entry"]["id"]
+    linked_gap = client.post("/api/observation_gap/register",
+                             json=_gap_payload(监测站点="迟到站B", route_id=route_id)).json()
+    assert linked_gap["ok"]
+    route_eval = client.get(f"/api/pipeline/route/{route_id}/observation").json()
+    assert route_eval["found"]
+    assert route_eval["summary"]["not_passable_minutes"] == 60
+    assert route_eval["next_check"]["module"] == "water_gauge"
+    assert route_eval["next_check"]["action"] == "记录水位"
+
+    safety = client.get(f"/api/pipeline/route/{route_id}/safety").json()
+    assert safety["safe_to_navigate"] is False
+    assert safety["observation"]["summary"]["conclusion"] == "尚不能认作可通行"

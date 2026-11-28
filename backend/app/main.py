@@ -35,6 +35,7 @@ def overview() -> dict[str, object]:
 
 
 # 资源路由含 /api/{module}，必须放在 health / overview 之后注册，
-# 否则固定路径会被动态路径抢先匹配。
+# 否则固定路径会被动态路径抢先匹配。专用路由先于资源路由注册，
+# 保证 /api/observation_gap/{id}/receipts 这类固定路径不被 /api/{module}/{id} 抢先。
 for module in ROUTERS:
     app.include_router(module.router)
